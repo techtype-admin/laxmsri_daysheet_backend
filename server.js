@@ -12,28 +12,25 @@ const app = express();
 const port = process.env.PORT || 3000;
 
 const allowedOrigins = [
-  "http://localhost:5173",
+"http://localhost:5173",
   "http://localhost:3000",
   "https://laxmsri-daysheet-backend.onrender.com",
   "https://laxmsridaysheetfrontend.vercel.app",
 ];
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    // Allow requests with no origin (like Postman, curl, or server-to-server)
-    if (!origin) return callback(null, true);
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error(`CORS blocked for origin: ${origin}`));
-  },
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-};
-
-app.use(cors(corsOptions));
-app.options("/{*splat}", cors(corsOptions));
+app.use(
+  cors({
+    origin: function (origin, callback) {
+      // allow requests with no origin (like mobile apps or curl)
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error("Not allowed by CORS"));
+      }
+    },
+    credentials: true,
+  })
+);
 
 app.use(morgan("dev"));
 app.use(express.json());
