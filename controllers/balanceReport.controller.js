@@ -26,39 +26,41 @@ const extractAmount = (input, fallback = 0) => {
 };
 
 const getPriorClosingBalance = async (beforeDate) => {
-  // 1. Most recent BalanceReport strictly before `beforeDate`
-  const prevReport = await BalanceReport.findOne({
-    reportDate: { $lt: beforeDate },
-  })
-    .sort({ reportDate: -1 })
-    .lean();
+  const [prevReport, prevSheet] = await Promise.all([
+    BalanceReport.findOne({
+      reportDate: { $lt: beforeDate },
+    })
+      .sort({ reportDate: -1 })
+      .lean(),
+    DaySheet
+      ? DaySheet.findOne({
+          sheetDate: { $lt: beforeDate },
+        })
+          .sort({ sheetDate: -1 })
+          .lean()
+      : Promise.resolve(null),
+  ]);
 
-  if (prevReport) {
+  const reportDate = prevReport?.reportDate || null;
+  const sheetDate = prevSheet?.sheetDate || null;
+
+  if (reportDate && (!sheetDate || reportDate >= sheetDate)) {
     return {
       amount: extractAmount(prevReport.closingBalance, 0),
       source: "BalanceReport",
-      sourceDate: prevReport.reportDate,
+      sourceDate: reportDate,
     };
   }
 
-  // 2. Fallback to most recent DaySheet strictly before `beforeDate`
-  if (DaySheet) {
-    const prevSheet = await DaySheet.findOne({
-      sheetDate: { $lt: beforeDate },
-    })
-      .sort({ sheetDate: -1 })
-      .lean();
-
-    if (prevSheet) {
-      return {
-        amount: toSafeNumber(
-          prevSheet.closingBalance ?? prevSheet.availableCash,
-          0
-        ),
-        source: "DaySheet",
-        sourceDate: prevSheet.sheetDate,
-      };
-    }
+  if (sheetDate) {
+    return {
+      amount: toSafeNumber(
+        prevSheet.closingBalance ?? prevSheet.availableCash,
+        0
+      ),
+      source: "DaySheet",
+      sourceDate: sheetDate,
+    };
   }
 
   return {
@@ -73,13 +75,6 @@ const normalizeReportPayload = (
   existingDoc = null,
   carriedOpeningAmount = 0
 ) => {
-  const openingAmount =
-    body.openingBalance !== undefined
-      ? extractAmount(body.openingBalance, carriedOpeningAmount)
-      : existingDoc?.openingBalance !== undefined
-        ? extractAmount(existingDoc.openingBalance, carriedOpeningAmount)
-        : carriedOpeningAmount;
-
   const grandTotal =
     body.grandTotal !== undefined
       ? { amount: extractAmount(body.grandTotal, 0) }
@@ -97,7 +92,7 @@ const normalizeReportPayload = (
       : { amount: computedDiff };
 
   return {
-    openingBalance: { amount: openingAmount },
+    openingBalance: { amount: toSafeNumber(carriedOpeningAmount, 0) },
     grandTotal,
     closingBalance,
     difference,
