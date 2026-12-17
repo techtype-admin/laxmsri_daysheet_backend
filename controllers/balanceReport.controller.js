@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import BalanceReport from "../models/balanceReport.model.js";
+import DaySheet from "../models/daysheet.model.js";
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -24,23 +25,70 @@ const extractAmount = (input, fallback = 0) => {
   return toSafeNumber(input, fallback);
 };
 
-const normalizeReportPayload = (body = {}, existingDoc = null) => {
-  const openingBalance =
+const getPriorClosingBalance = async (beforeDate) => {
+  // 1. Most recent BalanceReport strictly before `beforeDate`
+  const prevReport = await BalanceReport.findOne({
+    reportDate: { $lt: beforeDate },
+  })
+    .sort({ reportDate: -1 })
+    .lean();
+
+  if (prevReport) {
+    return {
+      amount: extractAmount(prevReport.closingBalance, 0),
+      source: "BalanceReport",
+      sourceDate: prevReport.reportDate,
+    };
+  }
+
+  // 2. Fallback to most recent DaySheet strictly before `beforeDate`
+  if (DaySheet) {
+    const prevSheet = await DaySheet.findOne({
+      sheetDate: { $lt: beforeDate },
+    })
+      .sort({ sheetDate: -1 })
+      .lean();
+
+    if (prevSheet) {
+      return {
+        amount: toSafeNumber(
+          prevSheet.closingBalance ?? prevSheet.availableCash,
+          0
+        ),
+        source: "DaySheet",
+        sourceDate: prevSheet.sheetDate,
+      };
+    }
+  }
+
+  return {
+    amount: 0,
+    source: "default",
+    sourceDate: null,
+  };
+};
+
+const normalizeReportPayload = (
+  body = {},
+  existingDoc = null,
+  carriedOpeningAmount = 0
+) => {
+  const openingAmount =
     body.openingBalance !== undefined
-      ? { amount: extractAmount(body.openingBalance, 0) }
-      : existingDoc?.openingBalance
-        ? { amount: toSafeNumber(existingDoc.openingBalance.amount, 0) }
-        : undefined;
+      ? extractAmount(body.openingBalance, carriedOpeningAmount)
+      : existingDoc?.openingBalance !== undefined
+        ? extractAmount(existingDoc.openingBalance, carriedOpeningAmount)
+        : carriedOpeningAmount;
 
   const grandTotal =
     body.grandTotal !== undefined
       ? { amount: extractAmount(body.grandTotal, 0) }
-      : { amount: toSafeNumber(existingDoc?.grandTotal?.amount, 0) };
+      : { amount: extractAmount(existingDoc?.grandTotal, 0) };
 
   const closingBalance =
     body.closingBalance !== undefined
       ? { amount: extractAmount(body.closingBalance, 0) }
-      : { amount: toSafeNumber(existingDoc?.closingBalance?.amount, 0) };
+      : { amount: extractAmount(existingDoc?.closingBalance, 0) };
 
   const computedDiff = closingBalance.amount - grandTotal.amount;
   const difference =
@@ -48,22 +96,17 @@ const normalizeReportPayload = (body = {}, existingDoc = null) => {
       ? { amount: extractAmount(body.difference, computedDiff) }
       : { amount: computedDiff };
 
-  const payload = {
+  return {
+    openingBalance: { amount: openingAmount },
     grandTotal,
     closingBalance,
     difference,
   };
-
-  if (openingBalance !== undefined) {
-    payload.openingBalance = openingBalance;
-  }
-
-  return payload;
 };
 
 /**
- * GET /api/balance-reports/opening-balance?date=YYYY-MM-DD
- * Fetches opening balance for `date` from the most recent prior BalanceReport.
+ * GET /api/reports/opening-balance?date=YYYY-MM-DD
+ * Returns the most recent prior day's closingBalance as the openingBalance for `date`.
  */
 export const getOpeningBalance = async (req, res) => {
   try {
@@ -71,54 +114,23 @@ export const getOpeningBalance = async (req, res) => {
       req.query?.date || req.params?.date || getTodayLocalDate()
     ).trim();
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+    if (!DATE_REGEX.test(targetDate)) {
       return res.status(400).json({
         success: false,
         message: "date must be in YYYY-MM-DD format",
       });
     }
 
-    // 1. Check BalanceReport for the targetDate (or most recent report on/before targetDate)
-    const reportDoc = await BalanceReport.findOne({
-      reportDate: { $lte: targetDate },
-    })
-      .sort({ reportDate: -1 })
-      .lean();
-
-    if (reportDoc) {
-      const amount = toSafeNumber(
-        reportDoc.openingBalance?.amount ?? reportDoc.openingBalance,
-        0
-      );
-      return res.status(200).json({
-        success: true,
-        data: {
-          date: targetDate,
-          openingBalance: amount,
-          source: "BalanceReport",
-          sourceDate: reportDoc.reportDate,
-        },
-      });
-    }
-
-    // 2. Fallback to previous DaySheet if no BalanceReport exists
-    const previousSheet = await DaySheet.findOne({
-      sheetDate: { $lt: targetDate },
-    })
-      .sort({ sheetDate: -1 })
-      .lean();
-
-    const sheetOpening = previousSheet
-      ? toSafeNumber(previousSheet.closingBalance ?? previousSheet.availableCash, 0)
-      : 0;
+    const prior = await getPriorClosingBalance(targetDate);
 
     return res.status(200).json({
       success: true,
+      openingBalance: prior.amount,
       data: {
         date: targetDate,
-        openingBalance: sheetOpening,
-        source: previousSheet ? "DaySheet" : "default",
-        sourceDate: previousSheet?.sheetDate || null,
+        openingBalance: prior.amount,
+        source: prior.source,
+        sourceDate: prior.sourceDate,
       },
     });
   } catch (err) {
@@ -128,8 +140,9 @@ export const getOpeningBalance = async (req, res) => {
     });
   }
 };
+
 /**
- * POST /api/balance-reports
+ * POST /api/reports
  * Creates or upserts a BalanceReport for a given reportDate (YYYY-MM-DD).
  */
 export const saveBalanceReport = async (req, res) => {
@@ -142,8 +155,12 @@ export const saveBalanceReport = async (req, res) => {
       });
     }
 
-    const existing = await BalanceReport.findOne({ reportDate });
-    const normalized = normalizeReportPayload(req.body, existing);
+    const [existing, prior] = await Promise.all([
+      BalanceReport.findOne({ reportDate }),
+      getPriorClosingBalance(reportDate),
+    ]);
+
+    const normalized = normalizeReportPayload(req.body, existing, prior.amount);
 
     const report = await BalanceReport.findOneAndUpdate(
       { reportDate },
@@ -189,7 +206,7 @@ export const saveBalanceReport = async (req, res) => {
 };
 
 /**
- * PUT / PATCH /api/balance-reports/:idOrDate
+ * PUT / PATCH /api/reports/:idOrDate
  * Updates an existing BalanceReport by Mongo ObjectId or YYYY-MM-DD reportDate.
  */
 export const updateBalanceReport = async (req, res) => {
@@ -227,7 +244,8 @@ export const updateBalanceReport = async (req, res) => {
       });
     }
 
-    const normalized = normalizeReportPayload(req.body, existing);
+    const prior = await getPriorClosingBalance(nextReportDate);
+    const normalized = normalizeReportPayload(req.body, existing, prior.amount);
 
     const updated = await BalanceReport.findByIdAndUpdate(
       existing._id,
