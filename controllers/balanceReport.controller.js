@@ -54,10 +54,7 @@ const getPriorClosingBalance = async (beforeDate) => {
 
   if (sheetDate) {
     return {
-      amount: toSafeNumber(
-        prevSheet.closingBalance ?? prevSheet.availableCash,
-        0
-      ),
+      amount: toSafeNumber(prevSheet.closingBalance, 0),
       source: "DaySheet",
       sourceDate: sheetDate,
     };
@@ -73,8 +70,22 @@ const getPriorClosingBalance = async (beforeDate) => {
 const normalizeReportPayload = (
   body = {},
   existingDoc = null,
-  carriedOpeningAmount = 0
+  prior = { amount: 0, source: "default" }
 ) => {
+  const hasPrior = prior && prior.source !== "default";
+  const existingOpening =
+    existingDoc?.openingBalance !== undefined
+      ? extractAmount(existingDoc.openingBalance, 0)
+      : null;
+
+  const openingAmount = hasPrior
+    ? toSafeNumber(prior.amount, 0)
+    : body.openingBalance !== undefined
+      ? extractAmount(body.openingBalance, existingOpening ?? 0)
+      : existingOpening !== null
+        ? existingOpening
+        : 0;
+
   const grandTotal =
     body.grandTotal !== undefined
       ? { amount: extractAmount(body.grandTotal, 0) }
@@ -92,7 +103,7 @@ const normalizeReportPayload = (
       : { amount: computedDiff };
 
   return {
-    openingBalance: { amount: toSafeNumber(carriedOpeningAmount, 0) },
+    openingBalance: { amount: openingAmount },
     grandTotal,
     closingBalance,
     difference,
@@ -155,7 +166,7 @@ export const saveBalanceReport = async (req, res) => {
       getPriorClosingBalance(reportDate),
     ]);
 
-    const normalized = normalizeReportPayload(req.body, existing, prior.amount);
+    const normalized = normalizeReportPayload(req.body, existing, prior);
 
     const report = await BalanceReport.findOneAndUpdate(
       { reportDate },
@@ -240,7 +251,7 @@ export const updateBalanceReport = async (req, res) => {
     }
 
     const prior = await getPriorClosingBalance(nextReportDate);
-    const normalized = normalizeReportPayload(req.body, existing, prior.amount);
+    const normalized = normalizeReportPayload(req.body, existing, prior);
 
     const updated = await BalanceReport.findByIdAndUpdate(
       existing._id,
@@ -279,4 +290,4 @@ export const updateBalanceReport = async (req, res) => {
       message: err?.message || "Failed to update balance report",
     });
   }
-};
+}; 
