@@ -1,5 +1,3 @@
-
-
 import { EventEmitter } from "node:events";
 import DaySheet from "../models/daysheet.model.js";
 
@@ -66,7 +64,11 @@ const normalizeStaffPayment = (staffData, carriedMeta = {}) => {
       ? outPayments.reduce((sum, r) => sum + toNum(r.amount), 0)
       : toNum(staffData?.outGrandTotal);
 
-  const openingBalance = toNum(carriedMeta.openingBalance ?? 0);
+  const openingBalance = toNum(
+    carriedMeta.openingBalance !== undefined && carriedMeta.openingBalance !== null
+      ? carriedMeta.openingBalance
+      : staffData?.openingBalance ?? 0
+  );
   const staffBalance = computeStaffBalance(
     openingBalance,
     inGrandTotal,
@@ -143,6 +145,48 @@ const applyStaffCarryForward = (onlinePayments = {}, staffCarryMap = {}) => {
   return next;
 };
 
+const buildStaffBalancesSummary = (onlinePayments = {}) => {
+  const byStaff = {};
+  let total = 0;
+
+  STAFF_KEYS.forEach((key, idx) => {
+    const entry = onlinePayments?.[key] || {};
+    const inPayments = normalizeEntries(entry.inPayments);
+    const outPayments = normalizeEntries(entry.outPayments);
+    const inGrandTotal =
+      inPayments.length > 0
+        ? inPayments.reduce((s, r) => s + toNum(r.amount), 0)
+        : toNum(entry.inGrandTotal);
+    const outGrandTotal =
+      outPayments.length > 0
+        ? outPayments.reduce((s, r) => s + toNum(r.amount), 0)
+        : toNum(entry.outGrandTotal);
+    const openingBalance = toNum(entry.openingBalance);
+    const rawBalance =
+      entry.staffBalance ?? entry.netTotal ?? entry.balance ?? entry.closingBalance;
+    const balance =
+      rawBalance !== undefined && rawBalance !== null
+        ? toNum(rawBalance)
+        : computeStaffBalance(openingBalance, inGrandTotal, outGrandTotal);
+
+    byStaff[key] = {
+      ...entry,
+      staffCode: (entry.staffCode || `STAFF ${idx + 1}`).trim(),
+      staffName: (entry.staffName || "").trim(),
+      openingBalance,
+      inPayments,
+      outPayments,
+      inGrandTotal,
+      outGrandTotal,
+      netTotal: balance,
+      staffBalance: balance,
+    };
+    total += balance;
+  });
+
+  return { byStaff, total };
+};
+
 const normalizeDenomination = (denomData) => {
   const breakdown = Array.isArray(denomData?.breakdown)
     ? denomData.breakdown.map((item) => {
@@ -158,60 +202,6 @@ const normalizeDenomination = (denomData) => {
 
   const grandTotal = breakdown.reduce((sum, item) => sum + toNum(item.total), 0);
   return { grandTotal, breakdown };
-};
-
-const computeSheetClosingBalance = (sheet, openingBalance) => {
-  const inflows =
-    toNum(openingBalance) +
-    toNum(sheet.cashPaymentsIn?.cash?.total) +
-    toNum(sheet.wholeSaleSales?.cash?.total) +
-    toNum(sheet.retailSales?.cash?.total);
-
-  const outflows =
-    toNum(sheet.cashPaymentsOut?.cash?.total) +
-    toNum(sheet.cashPaymentsOut?.making?.total) +
-    toNum(sheet.cashPaymentsOut?.cashPurchase?.total) +
-    toNum(sheet.cashDeposit?.cash?.total) +
-    toNum(sheet.expense?.generalExp?.total) +
-    toNum(sheet.expense?.parcelExp?.total) +
-    toNum(sheet.rent?.cash?.total) +
-    toNum(sheet.expense?.employeeExp?.total) +
-    toNum(sheet.expense?.otherExp?.total);
-
-  return inflows - outflows;
-};
-
-const recalculateForwardSheets = async (afterDate, startingSheet) => {
-  const laterSheets = await DaySheet.find({
-    sheetDate: { $gt: afterDate },
-  }).sort({ sheetDate: 1 });
-
-  let runningOpening = toNum(startingSheet?.closingBalance);
-  let prevDoc = startingSheet;
-
-  for (const doc of laterSheets) {
-    const runningStaffCarry = getStaffCarryForwardFromPrev(
-      prevDoc,
-      doc.sheetDate
-    );
-    const nextClosing = computeSheetClosingBalance(doc, runningOpening);
-    doc.openingBalance = runningOpening;
-    doc.closingBalance = nextClosing;
-    doc.onlinePayments = applyStaffCarryForward(
-      doc.onlinePayments,
-      runningStaffCarry
-    );
-    await doc.save();
-
-    daySheetEvents.emit("change", {
-      type: "upsert",
-      sheetDate: doc.sheetDate,
-      data: doc,
-    });
-
-    runningOpening = nextClosing;
-    prevDoc = doc;
-  }
 };
 
 const buildDaySheetPayload = (body = {}, staffCarryMap = {}) => {
@@ -378,21 +368,9 @@ export const upsertDaySheet = async (req, res) => {
       return res.status(400).json({ message: error });
     }
 
-    const openingBalance = previousSheet
-      ? toNum(previousSheet.closingBalance ?? previousSheet.availableCash)
-      : 0;
-
-    const closingBalance = computeSheetClosingBalance(data, openingBalance);
-
-    const payloadToSave = {
-      ...data,
-      openingBalance,
-      closingBalance,
-    };
-
     const savedSheet = await DaySheet.findOneAndUpdate(
       { sheetDate: data.sheetDate },
-      { $set: payloadToSave },
+      { $set: data },
       {
         new: true,
         upsert: true,
@@ -401,7 +379,7 @@ export const upsertDaySheet = async (req, res) => {
       }
     );
 
-    await recalculateForwardSheets(savedSheet.sheetDate, savedSheet);
+    const staffSummary = buildStaffBalancesSummary(savedSheet.onlinePayments);
 
     daySheetEvents.emit("change", {
       type: "upsert",
@@ -411,7 +389,11 @@ export const upsertDaySheet = async (req, res) => {
 
     return res.status(200).json({
       message: `DaySheet saved for ${data.sheetDate}`,
-      data: savedSheet,
+      data: {
+        ...savedSheet.toObject(),
+        onlinePayments: staffSummary.byStaff,
+        onlinePaymentsTotal: staffSummary.total,
+      },
     });
   } catch (err) {
     if (err.code === 11000) {
@@ -430,14 +412,22 @@ export const getDaySheetByDate = async (req, res) => {
       return res.status(400).json({ message: "Invalid date format" });
     }
 
-    const sheet = await DaySheet.findOne({ sheetDate });
+    const sheet = await DaySheet.findOne({ sheetDate }).lean();
     if (!sheet) {
       return res
         .status(404)
         .json({ message: "No DaySheet found for this date" });
     }
 
-    return res.status(200).json({ data: sheet });
+    const staffSummary = buildStaffBalancesSummary(sheet.onlinePayments);
+
+    return res.status(200).json({
+      data: {
+        ...sheet,
+        onlinePayments: staffSummary.byStaff,
+        onlinePaymentsTotal: staffSummary.total,
+      },
+    });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -466,8 +456,17 @@ export const getDaySheets = async (req, res) => {
       }
     }
 
-    const sheets = await DaySheet.find(filter).sort({ sheetDate: -1 });
-    return res.status(200).json({ data: sheets });
+    const sheets = await DaySheet.find(filter).sort({ sheetDate: -1 }).lean();
+    const enriched = sheets.map((sheet) => {
+      const staffSummary = buildStaffBalancesSummary(sheet.onlinePayments);
+      return {
+        ...sheet,
+        onlinePayments: staffSummary.byStaff,
+        onlinePaymentsTotal: staffSummary.total,
+      };
+    });
+
+    return res.status(200).json({ data: enriched });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -486,21 +485,6 @@ export const deleteDaySheetByDate = async (req, res) => {
         .status(404)
         .json({ message: "No DaySheet found for this date" });
     }
-
-    const previousSheet = await DaySheet.findOne({
-      sheetDate: { $lt: sheetDate },
-    })
-      .sort({ sheetDate: -1 })
-      .lean();
-
-    const fallbackClosing = previousSheet
-      ? toNum(previousSheet.closingBalance ?? previousSheet.availableCash)
-      : 0;
-
-    await recalculateForwardSheets(sheetDate, {
-      ...(previousSheet || {}),
-      closingBalance: fallbackClosing,
-    });
 
     daySheetEvents.emit("change", {
       type: "delete",

@@ -28,6 +28,7 @@ const staffOnlinePaymentSchema = new mongoose.Schema(
     inGrandTotal: { type: Number, default: 0 },
     outGrandTotal: { type: Number, default: 0 },
     netTotal: { type: Number, default: 0 },
+    staffBalance: { type: Number, default: 0 },
   },
   { _id: false }
 );
@@ -41,6 +42,7 @@ const defaultStaffOnlinePayment = () => ({
   inGrandTotal: 0,
   outGrandTotal: 0,
   netTotal: 0,
+  staffBalance: 0,
 });
 
 const daySheetSchema = new mongoose.Schema(
@@ -49,7 +51,6 @@ const daySheetSchema = new mongoose.Schema(
       type: String,
       required: true,
       unique: true,
-      index: true,
       match: /^\d{4}-\d{2}-\d{2}$/,
     },
     fromDate: { type: String, default: "" },
@@ -140,10 +141,18 @@ const daySheetSchema = new mongoose.Schema(
         },
       ],
     },
+    dayCalculations: {
+      openingBalance: { type: Number, default: 0 },
+      closingBalance: { type: Number, default: 0 },
+      grandTotal: { type: Number, default: 0 },
+      difference: { type: Number, default: 0 },
+      availableCashTotal: { type: Number, default: 0 },
+      onlinePaymentsTotal: { type: Number, default: 0 },
+      source: { type: String, trim: true, default: "" },
+      sourceDate: { type: String, trim: true, default: "" },
+    },
   },
   { timestamps: true }
 );
-
-daySheetSchema.index({ sheetDate: 1 }, { unique: true });
 
 export default mongoose.model("DaySheet", daySheetSchema);

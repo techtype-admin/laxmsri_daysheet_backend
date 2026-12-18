@@ -1,16 +1,15 @@
 import mongoose from "mongoose";
 import BalanceReport from "../models/balanceReport.model.js";
-import DaySheet from "../models/daysheet.model.js";
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
-const getTodayLocalDate = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
+const getTodayISTDate = () =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 
 const toSafeNumber = (val, fallback = 0) => {
   if (val === undefined || val === null || val === "") return fallback;
@@ -26,44 +25,24 @@ const extractAmount = (input, fallback = 0) => {
 };
 
 const getPriorClosingBalance = async (beforeDate) => {
-  const [prevReport, prevSheet] = await Promise.all([
-    BalanceReport.findOne({
-      reportDate: { $lt: beforeDate },
-    })
-      .sort({ reportDate: -1 })
-      .lean(),
-    DaySheet
-      ? DaySheet.findOne({
-          sheetDate: { $lt: beforeDate },
-        })
-          .sort({ sheetDate: -1 })
-          .lean()
-      : Promise.resolve(null),
-  ]);
+  const prevReport = await BalanceReport.findOne({
+    reportDate: { $lt: beforeDate },
+  })
+    .sort({ reportDate: -1 })
+    .lean();
 
-  const reportDate = prevReport?.reportDate || null;
-  const sheetDate = prevSheet?.sheetDate || null;
-
-  if (reportDate && (!sheetDate || reportDate >= sheetDate)) {
+  if (!prevReport?.reportDate) {
     return {
-      amount: extractAmount(prevReport.closingBalance, 0),
-      source: "BalanceReport",
-      sourceDate: reportDate,
-    };
-  }
-
-  if (sheetDate) {
-    return {
-      amount: toSafeNumber(prevSheet.closingBalance, 0),
-      source: "DaySheet",
-      sourceDate: sheetDate,
+      amount: 0,
+      source: "default",
+      sourceDate: null,
     };
   }
 
   return {
-    amount: 0,
-    source: "default",
-    sourceDate: null,
+    amount: extractAmount(prevReport.closingBalance, 0),
+    source: "BalanceReport",
+    sourceDate: prevReport.reportDate,
   };
 };
 
@@ -112,12 +91,11 @@ const normalizeReportPayload = (
 
 /**
  * GET /api/reports/opening-balance?date=YYYY-MM-DD
- * Returns the most recent prior day's closingBalance as the openingBalance for `date`.
  */
 export const getOpeningBalance = async (req, res) => {
   try {
     const targetDate = String(
-      req.query?.date || req.params?.date || getTodayLocalDate()
+      req.query?.date || req.params?.date || getTodayISTDate()
     ).trim();
 
     if (!DATE_REGEX.test(targetDate)) {
@@ -149,7 +127,6 @@ export const getOpeningBalance = async (req, res) => {
 
 /**
  * POST /api/reports
- * Creates or upserts a BalanceReport for a given reportDate (YYYY-MM-DD).
  */
 export const saveBalanceReport = async (req, res) => {
   try {
@@ -213,7 +190,6 @@ export const saveBalanceReport = async (req, res) => {
 
 /**
  * PUT / PATCH /api/reports/:idOrDate
- * Updates an existing BalanceReport by Mongo ObjectId or YYYY-MM-DD reportDate.
  */
 export const updateBalanceReport = async (req, res) => {
   try {
@@ -290,4 +266,39 @@ export const updateBalanceReport = async (req, res) => {
       message: err?.message || "Failed to update balance report",
     });
   }
-}; 
+};
+
+/**
+ * GET /api/reports/:date
+ */
+export const getBalanceReportByDate = async (req, res) => {
+  try {
+    const reportDate = String(req.params?.date || "").trim();
+
+    if (!DATE_REGEX.test(reportDate)) {
+      return res.status(400).json({
+        success: false,
+        message: "date must be in YYYY-MM-DD format",
+      });
+    }
+
+    const report = await BalanceReport.findOne({ reportDate }).lean();
+
+    if (!report) {
+      return res.status(404).json({
+        success: false,
+        message: `Balance report not found for ${reportDate}`,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: report,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err?.message || "Failed to fetch balance report",
+    });
+  }
+};
