@@ -3,6 +3,7 @@ import DaySheet from "../models/daysheet.model.js";
 
 const daySheetEvents = new EventEmitter();
 const STAFF_KEYS = ["staff1", "staff2", "staff3", "staff4", "staff5"];
+const EDITABLE_PAST_DAYS = 2; // yesterday (1) and last 2 days (2)
 
 const toNum = (val) => {
   const parsed = parseFloat(val);
@@ -22,6 +23,20 @@ const getISTDateString = (input) => {
     month: "2-digit",
     day: "2-digit",
   }).format(dateObj);
+};
+
+const getDayAgeFromToday = (sheetDate, todayStr = getISTDateString()) => {
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(sheetDate || "") ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(todayStr || "")
+  ) {
+    return Infinity;
+  }
+  const [ty, tm, td] = todayStr.split("-").map(Number);
+  const [sy, sm, sd] = sheetDate.split("-").map(Number);
+  return Math.floor(
+    (Date.UTC(ty, tm - 1, td) - Date.UTC(sy, sm - 1, sd)) / 86400000
+  );
 };
 
 const getMonthKey = (dateStr) => {
@@ -204,7 +219,7 @@ const normalizeDenomination = (denomData) => {
   return { grandTotal, breakdown };
 };
 
-const buildDaySheetPayload = (body = {}, staffCarryMap = {}) => {
+const buildDaySheetPayload = (body = {}, staffCarryMap = {}, resolvedReason = "") => {
   const sheetDate = getISTDateString(body.sheetDate || body.fromDate);
   if (!sheetDate) {
     return { error: "Valid sheetDate or fromDate (YYYY-MM-DD) is required" };
@@ -317,6 +332,7 @@ const buildDaySheetPayload = (body = {}, staffCarryMap = {}) => {
       onlinePayments,
       availableCash,
       denomination,
+      reason: resolvedReason,
     },
   };
 };
@@ -353,6 +369,27 @@ export const upsertDaySheet = async (req, res) => {
         .json({ message: "Valid sheetDate or fromDate (YYYY-MM-DD) is required" });
     }
 
+    const todayStr = getISTDateString();
+    const dayAge = getDayAgeFromToday(sheetDate, todayStr);
+    const isWithinPastWindow = dayAge >= 1 && dayAge <= EDITABLE_PAST_DAYS;
+
+    const incomingReason =
+      typeof req.body?.reason === "string"
+        ? req.body.reason.trim()
+        : typeof req.body?.editReason === "string"
+          ? req.body.editReason.trim()
+          : "";
+
+    const existingSheet = await DaySheet.findOne({ sheetDate }).lean();
+
+    if (isWithinPastWindow && !incomingReason && !existingSheet?.reason) {
+      return res.status(400).json({
+        message: `Reason is required to create or edit DaySheet for yesterday or the last ${EDITABLE_PAST_DAYS} days`,
+      });
+    }
+
+    const resolvedReason = incomingReason || existingSheet?.reason || "";
+
     const previousSheet = await DaySheet.findOne({
       sheetDate: { $lt: sheetDate },
     })
@@ -363,7 +400,11 @@ export const upsertDaySheet = async (req, res) => {
       previousSheet,
       sheetDate
     );
-    const { data, error } = buildDaySheetPayload(req.body, staffCarryMap);
+    const { data, error } = buildDaySheetPayload(
+      req.body,
+      staffCarryMap,
+      resolvedReason
+    );
     if (error) {
       return res.status(400).json({ message: error });
     }
