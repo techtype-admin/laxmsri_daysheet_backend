@@ -151,7 +151,7 @@ const daySheetSchema = new mongoose.Schema(
       source: { type: String, trim: true, default: "" },
       sourceDate: { type: String, trim: true, default: "" },
     },
-    reason: { type: String, trim: true, default: "" },
+  
   },
   { timestamps: true }
 );
